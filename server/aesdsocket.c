@@ -4,9 +4,9 @@
 *Attributions
 * 1) Beej's Guide to Network Programming (https://beej.us/guide/bgnet/)
 * 2) Linux Man Pages (http://man7.org/linux/man-pages/)
-* 3) CU AESD Lecture Slides
-*
-*
+* 3) CU AESD Lecture Slides (A5)
+* 4) AESD coursera lecture slides for A6
+* 5) linked list implementation from FreeBSD queue.h implementation
 */
 
 
@@ -25,7 +25,9 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <stdbool.h> // Added for boolean
-
+#include <pthread.h> // for pthread_create and other posix threading library functions
+#include <time.h>     // For the timestamp thread
+#include "queue.h" // FreeBSD macro for singly linked lists(SLIST)
 
 #define PORT "9000"
 #define DATA_FILE "/var/tmp/aesdsocketdata"//appends to this file as per spec
@@ -35,24 +37,33 @@
 int server_socket_fd = -1; //returns -1 as per assignment instructions
 int client_socket_fd = -1;
 
+// A6 edit here
+//sig_atomic_t: to ensure read/write happens in one CPU instruction (prevents torn reads)
+volatile sig_atomic_t shutdown_flag = 0; // Safe flag for the signal handler
+
+// acts as a locking key here
+pthread_mutex_t file_mutex; // protects the data file
+
+// Defines the structure for thread data
+// Attribution: Structure layout and singly linked list macro are from coursera lecture slides
+typedef struct slist_data_s {
+    pthread_t thread_id;  // Stores unique ID of the spawned thread
+    int client_sockfd;  // thread will talk to this socket descriptor
+    int thread_complete_flag; // 0 = running, 1 = finished and ready to join
+    SLIST_ENTRY(slist_data_s) entries; //macro from queue.h, that automatically created the next pointer for the linked list
+} slist_data_t;
+
+// Initializes the head of the list (also a macro from queue.h)
+SLIST_HEAD(slisthead, slist_data_s) head;
+// A6 first major edit ends here
+
+
 // Signal Handler, for SIGINT (Ctrl+C) and SIGTERM
-void handle_signal(int sig) {
+void handle_signal(int sig) {  //edited for A6
     syslog(LOG_INFO, "Caught signal, exiting");
-
-    // Cleanup sockets
-    if (server_socket_fd != -1) {
-        close(server_socket_fd);
-    }
-    if (client_socket_fd != -1) {
-        close(client_socket_fd);
-    }
-
-    // Deletes the file
-    remove(DATA_FILE);
-
-    closelog();
-    exit(0);
+    shutdown_flag = 1;
 }
+
 
 // function to get IP address (IPv4 or IPv6) for logging
 void *get_in_addr(struct sockaddr *sa) {
@@ -87,6 +98,109 @@ void make_daemon() {
     open("/dev/null", O_WRONLY); // 2 (stderr)
 }
 
+// --- THREAD FUNCTION --- A6 edit start for threading
+void *connection_handler(void *thread_param) { //runs concurrently for every new client connection
+    // Cast the generic pointer back to our struct
+    slist_data_t *thread_data = (slist_data_t *)thread_param;
+    
+    char temp_buffer[BUFFER_SIZE];
+    char *packet_buffer = NULL;
+    size_t current_len = 0;
+    ssize_t bytes_received;
+
+    // RECEIVE DATA
+    while ((bytes_received = recv(thread_data->client_sockfd, temp_buffer, BUFFER_SIZE, 0)) > 0) {
+        char *new_ptr = realloc(packet_buffer, current_len + bytes_received + 1);
+        if (!new_ptr) {
+            perror("realloc failed");
+            free(packet_buffer);
+            close(thread_data->client_sockfd);
+            thread_data->thread_complete_flag = 1;
+            return thread_param;
+        }
+        packet_buffer = new_ptr;
+        memcpy(packet_buffer + current_len, temp_buffer, bytes_received);
+        current_len += bytes_received;
+        packet_buffer[current_len] = '\0';
+
+        if (memchr(temp_buffer, '\n', bytes_received) != NULL) {
+            break; // Packet complete (newline found)
+        }
+    }
+
+    //  Write To File (MUTEX PROTECTED) process
+    if (packet_buffer) {
+        pthread_mutex_lock(&file_mutex); // Grabs the key, and blocks any other thread from accessing the file 
+        
+        int file_fd = open(DATA_FILE, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (file_fd != -1) {
+            write(file_fd, packet_buffer, current_len);
+            close(file_fd); //to close the file before unlocking
+        }
+        
+        pthread_mutex_unlock(&file_mutex); // Gives it back, by allowing the next waiting thread to access the file
+        free(packet_buffer);
+    }
+
+    // READ FROM FILE AND SEND BACK (MUTEX PROTECTED) 
+    pthread_mutex_lock(&file_mutex); // Grab the key and locks again
+    
+    int file_fd = open(DATA_FILE, O_RDONLY);
+    if (file_fd != -1) {
+        char send_buffer[BUFFER_SIZE];
+        ssize_t bytes_read;
+        while ((bytes_read = read(file_fd, send_buffer, BUFFER_SIZE)) > 0) {
+            send(thread_data->client_sockfd, send_buffer, bytes_read, 0);
+        }
+        close(file_fd);
+    }
+    
+    pthread_mutex_unlock(&file_mutex); // Give it back (key), unlocks
+
+    // CLEANUP process
+    close(thread_data->client_sockfd); //closes clients connection
+    thread_data->thread_complete_flag = 1; // sets flag to 1, safe to call pthread_join
+    
+    return thread_param;
+} //A6 edit ends for threading
+
+// --- TIMESTAMP THREAD FUNCTION --- A6 time stamp edit
+// This is a background thread, that appends the current time every 10 seconds
+void *timestamp_handler(void *arg) {
+    while (!shutdown_flag) {
+        //  sleep in 1-second increments to exit quickly if a signal arrives.
+        // If sleep(10), the program would hang for up to 10 seconds on exit.
+        for (int i = 0; i < 10 && !shutdown_flag; i++) {
+            sleep(1);
+        }
+        
+        if (shutdown_flag) break; // exits ASAP if a signal was caught
+
+        // Get time and format it to RFC 2822
+        time_t t;
+        struct tm *tmp;
+        char time_str[100];
+        
+        time(&t);
+        tmp = localtime(&t);
+        
+        // strftime formats time as per assignment instruction with RFC 2822 standard
+        strftime(time_str, sizeof(time_str), "timestamp:%a, %d %b %Y %T %z\n", tmp);
+
+        // WRITE TIMESTAMP TO FILE (MUTEX PROTECTED) 
+        pthread_mutex_lock(&file_mutex); // Grab the key, locks the mutex (to not write the timestamp in the middle of a clients packet
+        
+        int file_fd = open(DATA_FILE, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (file_fd != -1) {
+            write(file_fd, time_str, strlen(time_str));
+            close(file_fd);
+        }
+        
+        pthread_mutex_unlock(&file_mutex); // Give it back, unlocks mutex
+    }
+    return NULL;
+}
+
 
 
 int main(int argc, char *argv[]) {
@@ -108,8 +222,10 @@ int main(int argc, char *argv[]) {
         perror("Signal setup failed");
         return -1;
     }
-
-    //  Socket Setup (attribution - using getaddrinfo from lecture slides)
+// Ignores SIGPIPE to prevent silent crashes when clients disconnect early
+// allows the thread to exit gracefully
+    signal(SIGPIPE, SIG_IGN);
+    //  Socket Setup (attribution - using getaddrinfo from AESD coursera lecture slides)
     struct addrinfo hints, *servinfo, *p;
     int yes = 1;
     int status;
@@ -160,90 +276,101 @@ int main(int argc, char *argv[]) {
     if (daemon_mode) {
         make_daemon();
     }
-    // --- DAEMON MODE END ---
+// --- DAEMON MODE END ---
 
-
-    // Listening process
+    // Listening process - if listen fails, need to exit
     if (listen(server_socket_fd, 10) == -1) {
         perror("listen");
         return -1;
     }
 
-    // Main Accept Loop
-    struct sockaddr_storage their_addr; // connectors' address information
+    //A6 edit here - Initializes the Linked List head and Mutex
+    SLIST_INIT(&head);
+    pthread_mutex_init(&file_mutex, NULL);
+
+    // A6 edit - Starts the Timestamp Thread
+    // done after make_daemon(), or else the fork() will destroy the thread
+    pthread_t timer_thread;
+    pthread_create(&timer_thread, NULL, timestamp_handler, NULL);
+
+    // Main Accept Loop Variables
+    struct sockaddr_storage their_addr; 
     socklen_t sin_size;
     char s[INET6_ADDRSTRLEN];
+    
+   
+    slist_data_t *curr = NULL;
+    slist_data_t *temp = NULL;
 
-    while (1) {
+// --- MAIN ACCEPT LOOP ---
+    // Replaced while(1) with while(!shutdown_flag) - to break the loop
+    while (!shutdown_flag) {
         sin_size = sizeof their_addr;
         client_socket_fd = accept(server_socket_fd, (struct sockaddr *)&their_addr, &sin_size);
+
         if (client_socket_fd == -1) {
+            // If the signal handler sets the flag, accept() gets interrupted (EINTR)
+            if (errno == EINTR) {
+                break; 
+            }
             perror("accept");
-            continue; //will Try again
+            continue;
         }
 
         // Logs connection
         inet_ntop(their_addr.ss_family, get_in_addr((struct sockaddr *)&their_addr), s, sizeof s);
         syslog(LOG_INFO, "Accepted connection from %s", s);
 
-        // --- RECEIVE DATA ---
-        // malloc/realloc because line length is not known
-        char *packet_buffer = NULL;
-        size_t current_len = 0;
-        char temp_buffer[BUFFER_SIZE];
-        ssize_t bytes_received;
+        // --- ALLOCATE NEW NODE ---
+        // allocate memory(dynamic) for the new threads' state on the heap
+        slist_data_t *new_node = malloc(sizeof(slist_data_t));
+        new_node->client_sockfd = client_socket_fd;
+        new_node->thread_complete_flag = 0; //initializes as running
 
-        // Loops until a newline is found
-        while ((bytes_received = recv(client_socket_fd, temp_buffer, BUFFER_SIZE, 0)) > 0) {
-            // Extends buffer
-            char *new_ptr = realloc(packet_buffer, current_len + bytes_received + 1);
-            if (!new_ptr) {
-                perror("realloc failed");
-                free(packet_buffer);
-                close(client_socket_fd);
-                return -1;
-            }
-            packet_buffer = new_ptr;
+        // --- CREATE WORKER THREAD ---
+        // creates the thread, points to connection_handler, passes the new_node as the argument
+        pthread_create(&(new_node->thread_id), NULL, connection_handler, new_node);
 
-            // Appends new data
-            memcpy(packet_buffer + current_len, temp_buffer, bytes_received);
-            current_len += bytes_received;
-            packet_buffer[current_len] = '\0'; // Null terminate safely
+        // --- INSERT INTO LINKED LIST ---
+        // attribution - SLIST insertion logic from AESD coursera lecture slides
+        SLIST_INSERT_HEAD(&head, new_node, entries);
 
-            // Checks for newline
-            if (memchr(temp_buffer, '\n', bytes_received) != NULL) {
-                break; // Packet complete
+        // --- CHECK FOR COMPLETED THREADS (CLEANUP) ---
+        // using _SAFE here, as it involves node deletion
+        SLIST_FOREACH_SAFE(curr, &head, entries, temp) {
+            if (curr->thread_complete_flag == 1) {
+                pthread_join(curr->thread_id, NULL); // Wait for it to fully close
+                SLIST_REMOVE(&head, curr, slist_data_s, entries); // Remove from list
+                free(curr); // Free the memory to prevent Valgrind leaks
             }
         }
-
-        // --- WRITE TO FILE ---
-        if (packet_buffer) {
-            int file_fd = open(DATA_FILE, O_WRONLY | O_CREAT | O_APPEND, 0644);
-            if (file_fd == -1) {
-                syslog(LOG_ERR, "Could not open file for writing");
-            } else {
-                write(file_fd, packet_buffer, current_len);
-                close(file_fd);
-            }
-            free(packet_buffer);
-        }
-
-        // --- READ FROM FILE AND SEND BACK ---
-        int file_fd = open(DATA_FILE, O_RDONLY);
-        if (file_fd != -1) {
-            char send_buffer[BUFFER_SIZE];
-            ssize_t bytes_read;
-            while ((bytes_read = read(file_fd, send_buffer, BUFFER_SIZE)) > 0) {
-                send(client_socket_fd, send_buffer, bytes_read, 0);
-            }
-            close(file_fd);
-        }
-
-        // Closes the connection
-        syslog(LOG_INFO, "Closed connection from %s", s);
-        close(client_socket_fd);
-        client_socket_fd = -1;
     }
+
+// --- GRACEFUL SHUTDOWN CLEANUP ---
+    syslog(LOG_INFO, "Performing graceful shutdown...");
+
+    //  RELEASE THE PORT IMMEDIATELY
+    // added this to prevent a valgrind based restart error 
+    // rapidly restarts the server for the Valgrind test.
+    if (server_socket_fd != -1) {
+        close(server_socket_fd);
+        server_socket_fd = -1; 
+    }
+
+    // Wait for the timer thread to finish
+    pthread_join(timer_thread, NULL);
+
+    // Wait for any remaining worker threads
+    SLIST_FOREACH_SAFE(curr, &head, entries, temp) { // loops through threads that were still processing clients
+        pthread_join(curr->thread_id, NULL);
+        SLIST_REMOVE(&head, curr, slist_data_s, entries);
+        free(curr);
+    }
+    
+    // Destroy mutex and cleanup file
+    pthread_mutex_destroy(&file_mutex);
+    remove(DATA_FILE);
+    closelog();
 
     return 0;
 }

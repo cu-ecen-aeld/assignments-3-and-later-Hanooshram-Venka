@@ -76,15 +76,20 @@ struct aesd_buffer_entry *aesd_circular_buffer_find_entry_offset_for_fpos(struct
 * Any necessary locking must be handled by the caller
 * Any memory referenced in @param add_entry must be allocated by and/or must have a lifetime managed by the caller.
 */
-void aesd_circular_buffer_add_entry(struct aesd_circular_buffer *buffer, const struct aesd_buffer_entry *add_entry)
+
+const char *aesd_circular_buffer_add_entry(struct aesd_circular_buffer *buffer, const struct aesd_buffer_entry *add_entry)
 {
-    /**
-    * TODO: implement per description
-    */
+    const char *overwritten_buffptr = NULL; // Default to NULL
 
+    if (buffer == NULL || add_entry == NULL) {
+        return NULL;
+    }
 
-if (buffer == NULL || add_entry == NULL) {
-        return;
+    // If the buffer is full, we are about to overwrite the data at in_offs.
+    // Save the pointer so the caller can free it!
+    if (buffer->full) {
+        overwritten_buffptr = buffer->entry[buffer->in_offs].buffptr;
+        buffer->out_offs = (buffer->out_offs + 1) % AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
     }
 
     // Stores the new entry at the current input offset
@@ -93,18 +98,14 @@ if (buffer == NULL || add_entry == NULL) {
     // Advances the input offset, wrapping around if necessary
     buffer->in_offs = (buffer->in_offs + 1) % AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
 
-    // If the buffer is full, advance the output offset to overwrite the oldest entry
-    if (buffer->full) {
-        buffer->out_offs = (buffer->out_offs + 1) % AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
-    }
-
     // Checks if the buffer has just reached full capacity
     if (buffer->in_offs == buffer->out_offs) {
         buffer->full = true;
     }
 
-
+    return overwritten_buffptr; 
 }
+
 
 /**
 * Initializes the circular buffer described by @param buffer to an empty struct

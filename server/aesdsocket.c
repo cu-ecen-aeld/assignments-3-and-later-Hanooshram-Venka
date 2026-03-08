@@ -29,9 +29,16 @@
 #include <time.h>     // For the timestamp thread
 #include "queue.h" // FreeBSD macro for singly linked lists(SLIST)
 
-#define PORT "9000"
-#define DATA_FILE "/var/tmp/aesdsocketdata"//appends to this file as per spec
+#define PORT "9000" //edited this block for A8
 #define BUFFER_SIZE 1024
+
+#define USE_AESD_CHAR_DEVICE 1
+
+#ifdef USE_AESD_CHAR_DEVICE
+    #define DATA_FILE "/dev/aesdchar"
+#else
+    #define DATA_FILE "/var/tmp/aesdsocketdata"
+#endif
 
 // Global variables for signal handling cleanup
 int server_socket_fd = -1; //returns -1 as per assignment instructions
@@ -288,10 +295,12 @@ int main(int argc, char *argv[]) {
     SLIST_INIT(&head);
     pthread_mutex_init(&file_mutex, NULL);
 
-    // A6 edit - Starts the Timestamp Thread
-    // done after make_daemon(), or else the fork() will destroy the thread
+    // A8 edit - Starts the Timestamp Thread
+#ifndef USE_AESD_CHAR_DEVICE
     pthread_t timer_thread;
+    // Only create the thread if using the regular text file
     pthread_create(&timer_thread, NULL, timestamp_handler, NULL);
+#endif
 
     // Main Accept Loop Variables
     struct sockaddr_storage their_addr; 
@@ -357,8 +366,10 @@ int main(int argc, char *argv[]) {
         server_socket_fd = -1; 
     }
 
+#ifndef USE_AESD_CHAR_DEVICE //A8 edit
     // Wait for the timer thread to finish
     pthread_join(timer_thread, NULL);
+#endif
 
     // Wait for any remaining worker threads
     SLIST_FOREACH_SAFE(curr, &head, entries, temp) { // loops through threads that were still processing clients
@@ -366,10 +377,12 @@ int main(int argc, char *argv[]) {
         SLIST_REMOVE(&head, curr, slist_data_s, entries);
         free(curr);
     }
-    
+
     // Destroy mutex and cleanup file
     pthread_mutex_destroy(&file_mutex);
+#ifndef USE_AESD_CHAR_DEVICE
     remove(DATA_FILE);
+#endif
     closelog();
 
     return 0;

@@ -4,7 +4,7 @@
  *  Created on: Oct 23, 2019
  *      Author: Dan Walkes
  */
-
+#include "aesd-circular-buffer.h" //added for A8
 #ifndef AESD_CHAR_DRIVER_AESDCHAR_H_
 #define AESD_CHAR_DRIVER_AESDCHAR_H_
 
@@ -28,6 +28,11 @@ struct aesd_dev
     /**
      * TODO: Add structure(s) and locks needed to complete assignment requirements
      */
+
+    struct aesd_circular_buffer circular_buffer; // Stores the 10 history entries
+    struct aesd_buffer_entry partial_entry;      // Stores unterminated strings (no '\n' yet)
+    struct mutex lock;                           // Protects the buffer and partial_entry from race conditions
+
     struct cdev cdev;     /* Char device structure      */
 };
 

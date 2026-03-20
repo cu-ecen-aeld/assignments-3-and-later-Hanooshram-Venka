@@ -6,6 +6,9 @@
  * @date 2020-03-01
  * @copyright Copyright (c) 2020
  *
+ *Edited by - Hanooshram Venkateswaran for A7
+ *
+ *
  */
 
 #ifdef __KERNEL__
@@ -32,8 +35,39 @@ struct aesd_buffer_entry *aesd_circular_buffer_find_entry_offset_for_fpos(struct
     /**
     * TODO: implement per description
     */
+
+    uint8_t index;
+    uint8_t i;
+    size_t current_char_offset = char_offset;
+
+    if (buffer == NULL || entry_offset_byte_rtn == NULL) {
+        return NULL;
+    }
+
+    index = buffer->out_offs;
+
+    // Iterates through maximum possible entries in the circular buffer
+    for (i = 0; i < AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED; i++) {
+
+        // Stops searching if the buffer is empty, or if all valid entries are checked
+        if (!buffer->full && (index == buffer->in_offs)) {
+            break;
+        }
+
+        // Checks if the desired character offset falls within the current entry's size 
+        if (current_char_offset < buffer->entry[index].size) {
+            *entry_offset_byte_rtn = current_char_offset;
+            return &(buffer->entry[index]);
+        }
+
+        // Subtracts the current entry's size and advance to the next entry
+        current_char_offset -= buffer->entry[index].size;
+        index = (index + 1) % AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
+    }
+
     return NULL;
 }
+
 
 /**
 * Adds entry @param add_entry to @param buffer in the location specified in buffer->in_offs.
@@ -42,12 +76,36 @@ struct aesd_buffer_entry *aesd_circular_buffer_find_entry_offset_for_fpos(struct
 * Any necessary locking must be handled by the caller
 * Any memory referenced in @param add_entry must be allocated by and/or must have a lifetime managed by the caller.
 */
-void aesd_circular_buffer_add_entry(struct aesd_circular_buffer *buffer, const struct aesd_buffer_entry *add_entry)
+
+const char *aesd_circular_buffer_add_entry(struct aesd_circular_buffer *buffer, const struct aesd_buffer_entry *add_entry)
 {
-    /**
-    * TODO: implement per description
-    */
+    const char *overwritten_buffptr = NULL; // Default to NULL
+
+    if (buffer == NULL || add_entry == NULL) {
+        return NULL;
+    }
+
+    // If the buffer is full, we are about to overwrite the data at in_offs.
+    // Save the pointer so the caller can free it!
+    if (buffer->full) {
+        overwritten_buffptr = buffer->entry[buffer->in_offs].buffptr;
+        buffer->out_offs = (buffer->out_offs + 1) % AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
+    }
+
+    // Stores the new entry at the current input offset
+    buffer->entry[buffer->in_offs] = *add_entry;
+
+    // Advances the input offset, wrapping around if necessary
+    buffer->in_offs = (buffer->in_offs + 1) % AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
+
+    // Checks if the buffer has just reached full capacity
+    if (buffer->in_offs == buffer->out_offs) {
+        buffer->full = true;
+    }
+
+    return overwritten_buffptr; 
 }
+
 
 /**
 * Initializes the circular buffer described by @param buffer to an empty struct

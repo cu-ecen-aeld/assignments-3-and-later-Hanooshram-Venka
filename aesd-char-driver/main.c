@@ -20,6 +20,8 @@
 #include <linux/cdev.h>
 #include <linux/fs.h> // file_operations
 #include "aesdchar.h"
+#include "aesd_ioctl.h" //added for A9 here
+
 int aesd_major =   0; // use dynamic major
 int aesd_minor =   0;
 
@@ -193,12 +195,131 @@ out_unlock:
 
     return retval;
 }
+
+// Added for A9 here
+static long aesd_adjust_file_offset(struct file *filp, unsigned int write_cmd, unsigned int write_cmd_offset)
+{
+    struct aesd_dev *dev = filp->private_data;
+    long retval = 0;
+    loff_t new_fpos = 0;
+    struct aesd_buffer_entry *entry;
+    int i;
+    uint8_t buffer_index;
+    bool found = false;
+
+    // Lock the mutex
+    if (mutex_lock_interruptible(&dev->lock)) {
+        return -ERESTARTSYS;
+    }
+
+    // Starting at the oldest command
+    buffer_index = dev->circular_buffer.out_offs;
+
+    // Looping through the circular buffer chronologically
+    for (i = 0; i < AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED; i++) {
+        entry = &dev->circular_buffer.entry[buffer_index];
+
+        // If an empty spot is hit, then all the valid commands have been checked
+        if (entry->buffptr == NULL) {
+            break;
+        }
+
+        //To check is this the command index the user asked for
+        if (i == write_cmd) {
+            // Found the command,checking if the offset is within the bounds of this specific command
+            if (write_cmd_offset >= entry->size) {
+                retval = -EINVAL; // Offset is out of range
+                goto unlock;
+            }
+            // Adding the requested offset and marking it as 'found'
+            new_fpos += write_cmd_offset;
+            found = true;
+            break;
+        }
+
+        // If not the right command, add its entire size to the running file position
+        new_fpos += entry->size;
+
+        // Move to the next oldest command, wrapping around if necessary
+        buffer_index = (buffer_index + 1) % AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
+    }
+
+    // Check if the write_cmd index was out of bounds
+    if (!found) {
+        retval = -EINVAL;
+    } else {
+        // Success, saving the calculated position directly to the file pointer
+        filp->f_pos = new_fpos;
+    }
+
+unlock:
+    mutex_unlock(&dev->lock);
+    return retval;
+}
+
+long aesd_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+    long retval = 0;
+    struct aesd_seekto seekto;
+
+    //Only support the AESDCHAR_IOCSEEKTO command
+    switch (cmd) {
+        case AESDCHAR_IOCSEEKTO:
+            // copy the aesd_seekto struct from user space to kernel space
+            if (copy_from_user(&seekto, (const void __user *)arg, sizeof(seekto)) != 0) {
+                retval = -EFAULT;
+            } else {
+                // Calling helper function to update f_pos
+                retval = aesd_adjust_file_offset(filp, seekto.write_cmd, seekto.write_cmd_offset);
+            }
+            break;
+
+        default:
+            retval = -ENOTTY; // Error: command not supported
+            break;
+    }
+
+    return retval;
+}
+
+// Added for A9 here
+loff_t aesd_llseek(struct file *filp, loff_t offset, int whence)
+{
+    struct aesd_dev *dev = filp->private_data;
+    loff_t buffer_size = 0;
+    loff_t retval;
+    uint8_t index;
+    struct aesd_buffer_entry *entry;
+
+    // Lock the mutex to prevent data from changing when calculating size
+    if (mutex_lock_interruptible(&dev->lock)) {
+        return -ERESTARTSYS;
+    }
+
+    // Calculate total size of all content currently in the circular buffer
+    // (Referenced coursera lecture slides for this part)
+    AESD_CIRCULAR_BUFFER_FOREACH(entry, &dev->circular_buffer, index) {
+        if (entry->buffptr != NULL) {
+            buffer_size += entry->size;
+        }
+    }
+
+    // built-in kernel wrapper is used here
+    retval = fixed_size_llseek(filp, offset, whence, buffer_size);
+
+    // Unlock and return
+    mutex_unlock(&dev->lock);
+    return retval;
+}
+
 struct file_operations aesd_fops = {
     .owner =    THIS_MODULE,
     .read =     aesd_read,
     .write =    aesd_write,
     .open =     aesd_open,
     .release =  aesd_release,
+    .llseek =   aesd_llseek, //added for A9 here
+    .unlocked_ioctl = aesd_ioctl, //added for A9
 };
 
 static int aesd_setup_cdev(struct aesd_dev *dev)

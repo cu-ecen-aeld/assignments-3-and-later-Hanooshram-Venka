@@ -28,6 +28,8 @@
 #include <pthread.h> // for pthread_create and other posix threading library functions
 #include <time.h>     // For the timestamp thread
 #include "queue.h" // FreeBSD macro for singly linked lists(SLIST)
+#include <sys/ioctl.h> // added for A9
+#include "../aesd-char-driver/aesd_ioctl.h" // Added for A9, pointing to the driver directory
 
 #define PORT "9000" //edited this block for A8
 #define BUFFER_SIZE 1024
@@ -135,34 +137,102 @@ void *connection_handler(void *thread_param) { //runs concurrently for every new
         }
     }
 
-    //  Write To File (MUTEX PROTECTED) process
-    if (packet_buffer) {
-        pthread_mutex_lock(&file_mutex); // Grabs the key, and blocks any other thread from accessing the file 
-        
-        int file_fd = open(DATA_FILE, O_WRONLY | O_CREAT | O_APPEND, 0644);
-        if (file_fd != -1) {
-            write(file_fd, packet_buffer, current_len);
-            close(file_fd); //to close the file before unlocking
+// Added for A9: To check for the custom ioctl seek command
+    struct aesd_seekto seekto;
+    const char *ioctl_cmd = "AESDCHAR_IOCSEEKTO:";
+    bool is_ioctl = false;
+
+    // Checks if the packet string starts with  magic command
+    if (packet_buffer != NULL && strncmp(packet_buffer, ioctl_cmd, strlen(ioctl_cmd)) == 0) {
+        // Extracts the X and Y variables into the seekto struct
+        if (sscanf(packet_buffer, "AESDCHAR_IOCSEEKTO:%u,%u", &seekto.write_cmd, &seekto.write_cmd_offset) == 2) {
+            is_ioctl = true;
         }
-        
-        pthread_mutex_unlock(&file_mutex); // Gives it back, by allowing the next waiting thread to access the file
+    }
+
+    if (is_ioctl) {
+        // IOCTL SEEK PATH
+        // Open file once for both ioctl and reading
+        int file_fd = open(DATA_FILE, O_RDONLY);
+        if (file_fd != -1) {
+            // Send the seek parameters down to the custom driver
+            if (ioctl(file_fd, AESDCHAR_IOCSEEKTO, &seekto) != 0) {
+                syslog(LOG_ERR, "ioctl AESDCHAR_IOCSEEKTO failed");
+            } else {
+                // Reads from file and sends back using the same file descriptor
+                char send_buffer[BUFFER_SIZE];
+                ssize_t bytes_read;
+                while ((bytes_read = read(file_fd, send_buffer, BUFFER_SIZE)) > 0) {
+                    send(thread_data->client_sockfd, send_buffer, bytes_read, 0);
+                }
+            }
+            close(file_fd);
+        }
+    } else {
+        //  Normal WRITE/READ path
+        //  Writes To File (MUTEX PROTECTED) process
+        if (packet_buffer) {
+            pthread_mutex_lock(&file_mutex);
+
+            int file_fd = open(DATA_FILE, O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (file_fd != -1) {
+                write(file_fd, packet_buffer, current_len);
+                close(file_fd);
+            }
+
+            pthread_mutex_unlock(&file_mutex);
+        }
+
+        // Reads from file and send back (MUTEX PROTECTED)
+        pthread_mutex_lock(&file_mutex);
+
+        int file_fd = open(DATA_FILE, O_RDONLY);
+        if (file_fd != -1) {
+            char send_buffer[BUFFER_SIZE];
+            ssize_t bytes_read;
+            while ((bytes_read = read(file_fd, send_buffer, BUFFER_SIZE)) > 0) {
+                send(thread_data->client_sockfd, send_buffer, bytes_read, 0);
+            }
+            close(file_fd);
+        }
+
+        pthread_mutex_unlock(&file_mutex);
+    }
+
+    // Frees the packet buffer regardless of which path was taken
+    if (packet_buffer) {
         free(packet_buffer);
     }
 
+    //  Write To File (MUTEX PROTECTED) process
+//    if (packet_buffer) {
+  //      pthread_mutex_lock(&file_mutex); // Grabs the key, and blocks any other thread from accessing the file 
+        
+    //    int file_fd = open(DATA_FILE, O_WRONLY | O_CREAT | O_APPEND, 0644);
+      //  if (file_fd != -1) {
+        //    write(file_fd, packet_buffer, current_len);
+   //         close(file_fd); //to close the file before unlocking
+    //    }
+        
+     //   pthread_mutex_unlock(&file_mutex); // Gives it back, by allowing the next waiting thread to access the file
+      //  free(packet_buffer);
+  //  }
+
     // READ FROM FILE AND SEND BACK (MUTEX PROTECTED) 
-    pthread_mutex_lock(&file_mutex); // Grab the key and locks again
+  //  pthread_mutex_lock(&file_mutex); // Grab the key and locks again
     
-    int file_fd = open(DATA_FILE, O_RDONLY);
-    if (file_fd != -1) {
-        char send_buffer[BUFFER_SIZE];
-        ssize_t bytes_read;
-        while ((bytes_read = read(file_fd, send_buffer, BUFFER_SIZE)) > 0) {
-            send(thread_data->client_sockfd, send_buffer, bytes_read, 0);
-        }
-        close(file_fd);
-    }
+//    int file_fd = open(DATA_FILE, O_RDONLY);
+//    if (file_fd != -1) {
+ //       char send_buffer[BUFFER_SIZE];
+  //      ssize_t bytes_read;
+   //     while ((bytes_read = read(file_fd, send_buffer, BUFFER_SIZE)) > 0) {
+    //        send(thread_data->client_sockfd, send_buffer, bytes_read, 0);
+     //   }
+     //   close(file_fd);
+  //  }
     
-    pthread_mutex_unlock(&file_mutex); // Give it back (key), unlocks
+  //  pthread_mutex_unlock(&file_mutex); // Give it back (key), unlocks
+
 
     // CLEANUP process
     close(thread_data->client_sockfd); //closes clients connection
